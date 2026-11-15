@@ -32,3 +32,6 @@ Environment variables:
 - `GATEWAY_DEVICE_NAME` (default `ES_TAPE`): BLE advertising name used to find the Renpho tape.
 - `GATEWAY_DEVICE_MAC` (optional): BLE MAC address; if set, the gateway will connect to this address directly.
 - `GATEWAY_ACCEPT_LIVE_MEASUREMENTS` (default `false`): if `true`, forward provisional "P*" packets instead of only confirmed "S*" packets.
+
+The gateway allows 30 seconds without notifications before reconnecting a stalled
+stream. Brief pauses while positioning the tape keep the existing connection.

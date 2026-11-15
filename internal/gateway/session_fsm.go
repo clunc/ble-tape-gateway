@@ -38,9 +38,10 @@ func newSessionFSM(client ble.Client, publisher events.Publisher, logger *log.Lo
 		publisher: publisher,
 		logger:    logger,
 		state:     stateIdle,
-		// 3s gives the tape firmware room to pause between notifications without
-		// triggering a spurious disconnect (1s was too tight in practice).
-		inactivityWindow: 3 * time.Second,
+		// Brief notification gaps occur while positioning the tape. Do not
+		// disconnect a usable link after only 3s; allow 30s before recovering
+		// a stalled stream (also longer than the controller's 5s link timeout).
+		inactivityWindow: 30 * time.Second,
 		bo:               newBackoff(2*time.Second, 20*time.Second),
 	}
 }

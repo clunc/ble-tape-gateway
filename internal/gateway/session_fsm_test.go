@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"ble-tape-gateway/internal/ble"
@@ -17,6 +19,72 @@ type failingClient struct {
 	calls  int
 	closed bool
 	cancel context.CancelFunc
+}
+
+type streamingClient struct {
+	measurements chan ble.Measurement
+	errors       chan error
+	calls        atomic.Int32
+	closes       atomic.Int32
+}
+
+func (c *streamingClient) Stream(context.Context) (<-chan ble.Measurement, <-chan error, error) {
+	c.calls.Add(1)
+	return c.measurements, c.errors, nil
+}
+
+func (c *streamingClient) Close() error { c.closes.Add(1); return nil }
+
+type countingPublisher struct {
+	closingPublisher
+	measurements atomic.Int32
+}
+
+func (p *countingPublisher) Publish(context.Context, ble.Measurement) error {
+	p.measurements.Add(1)
+	return nil
+}
+
+func TestSessionAllowsBriefSilenceAndRecoversStalledStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		client := &streamingClient{measurements: make(chan ble.Measurement, 1), errors: make(chan error)}
+		publisher := &countingPublisher{}
+		fsm := newSessionFSM(client, publisher, log.New(io.Discard, "", 0))
+		fsm.bo = newBackoff(0, 0)
+		done := make(chan error, 1)
+		go func() { done <- fsm.run(ctx) }()
+		synctest.Wait()
+
+		// A pause while positioning the tape must not tear down the BLE link.
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if client.calls.Load() != 1 || client.closes.Load() != 0 {
+			t.Fatalf("brief silence restarted the connection: streams=%d closes=%d", client.calls.Load(), client.closes.Load())
+		}
+		client.measurements <- ble.Measurement{DeviceID: "test-tape", CircumferenceMM: 500}
+		synctest.Wait()
+		if publisher.measurements.Load() != 1 {
+			t.Fatal("measurement after a pause was not published")
+		}
+
+		// New activity resets the watchdog, but a truly stalled stream still recovers.
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		if client.calls.Load() != 1 {
+			t.Fatal("watchdog was not reset by the measurement")
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if client.calls.Load() != 2 || client.closes.Load() != 1 {
+			t.Fatalf("stalled stream did not reconnect: streams=%d closes=%d", client.calls.Load(), client.closes.Load())
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("shutdown error = %v", err)
+		}
+	})
 }
 
 func (c *failingClient) Stream(ctx context.Context) (<-chan ble.Measurement, <-chan error, error) {
