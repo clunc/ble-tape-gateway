@@ -87,13 +87,17 @@ func (s *sessionFSM) run(ctx context.Context) error {
 				s.transition(stateStopping)
 				return fmt.Errorf("restart required to rediscover Bluetooth adapter: %w", err)
 			}
-			// Scan timeout means the tape is not advertising yet. Back off here
-			// too so other BLE gateways can use the shared adapter between tries.
+			// An asleep tape is normal. Yield the shared adapter for two seconds
+			// without growing a 20-second blind period after repeated absent scans.
 			delay := s.bo.next()
+			if errors.Is(err, ble.ErrScanTimeout) {
+				s.bo.reset()
+				delay = s.bo.base
+			}
 			s.logger.Printf("stream start failed: %v; retrying in %s", err, delay)
 			s.transition(stateDisconnected)
 			if err := s.client.Close(); err != nil {
-				s.logger.Printf("closing client after failed start: %v", err)
+				return fmt.Errorf("closing client after failed start: %w", err)
 			}
 			if err := waitDelay(ctx, delay); err != nil {
 				s.transition(stateStopping)
@@ -114,6 +118,15 @@ func (s *sessionFSM) run(ctx context.Context) error {
 			case m, ok := <-measurements:
 				if !ok {
 					disconnectReason = "measurement channel closed"
+					// The producer closes both channels on exit. Preserve a
+					// queued terminal error when select chooses measurements first.
+					select {
+					case err := <-errs:
+						if err != nil {
+							disconnectReason = fmt.Sprintf("stream error: %v", err)
+						}
+					default:
+					}
 					break streamLoop
 				}
 				lastActivity = time.Now()
@@ -180,7 +193,7 @@ func (s *sessionFSM) handleDisconnect(ctx context.Context, reason string) error 
 	s.logger.Printf("connection closed (%s); reconnecting in %s", reason, delay)
 	s.transition(stateDisconnected)
 	if err := s.client.Close(); err != nil {
-		s.logger.Printf("closing client after disconnect: %v", err)
+		return fmt.Errorf("closing client after disconnect: %w", err)
 	}
 	if err := waitDelay(ctx, delay); err != nil {
 		s.transition(stateStopping)

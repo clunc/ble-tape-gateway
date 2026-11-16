@@ -37,6 +37,7 @@ type DSPSClient struct {
 
 	mu             sync.Mutex
 	cancel         context.CancelFunc
+	done           chan struct{}
 	adapter        *bluetooth.Adapter // created once, reused across sessions
 	adapterEnabled bool
 }
@@ -58,12 +59,14 @@ func NewDSPSClient(deviceID, deviceName, deviceMAC string, acceptLiveMetrics boo
 // Stream connects to the device, subscribes to notifications, and emits decoded measurements.
 func (c *DSPSClient) Stream(ctx context.Context) (<-chan Measurement, <-chan error, error) {
 	c.mu.Lock()
-	if c.cancel != nil {
+	if c.done != nil {
 		c.mu.Unlock()
 		return nil, nil, errors.New("stream already running")
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
+	done := make(chan struct{})
+	c.done = done
 	c.mu.Unlock()
 
 	measurements := make(chan Measurement, 32)
@@ -71,12 +74,26 @@ func (c *DSPSClient) Stream(ctx context.Context) (<-chan Measurement, <-chan err
 
 	started := make(chan error, 1)
 	go func() {
-		defer close(measurements)
-		defer close(errs)
-		defer c.clearCancel()
+		defer func() {
+			cancel()
+			close(errs)
+			close(measurements)
+			c.mu.Lock()
+			c.cancel = nil
+			c.done = nil
+			close(done)
+			c.mu.Unlock()
+		}()
 
 		if err := c.run(streamCtx, measurements, errs, started); err != nil && streamCtx.Err() == nil {
-			nonBlockingSend(errs, err)
+			// Activity markers must never hide the terminal connection error.
+			for len(errs) > 0 {
+				select {
+				case <-errs:
+				default:
+				}
+			}
+			errs <- err
 		}
 	}()
 
@@ -103,8 +120,7 @@ func (c *DSPSClient) Stream(ctx context.Context) (<-chan Measurement, <-chan err
 var ErrScanTimeout = errors.New("scan timeout")
 
 var (
-	parsedDSPSServiceUUID    = mustParseUUID(dspsServiceUUID)
-	parsedDSPSNotifyCharUUID = mustParseUUID(dspsNotifyCharUUID)
+	parsedDSPSServiceUUID = mustParseUUID(dspsServiceUUID)
 )
 
 func (c *DSPSClient) run(ctx context.Context, measurements chan<- Measurement, errs chan<- error, started chan<- error) error {
@@ -165,24 +181,8 @@ func (c *DSPSClient) run(ctx context.Context, measurements chan<- Measurement, e
 	connectName := connectAddr.String()
 	c.logger.Printf("connecting to %s", connectName)
 
-	disconnected := make(chan struct{}, 1)
-	adapter.SetConnectHandler(func(device bluetooth.Device, connected bool) {
-		if connected {
-			return
-		}
-		if device.Address == connectAddr {
-			select {
-			case disconnected <- struct{}{}:
-			default:
-			}
-		}
-	})
-	defer adapter.SetConnectHandler(nil)
-
-	// BlueZ's internal connection timeout is ~40s. After a failed connect,
-	// reset the adapter to clear HCI state — this avoids accumulated state
-	// causing the next attempt to block for 40s as well. We do NOT call
-	// Device1.Disconnect (abort), which confuses the device firmware.
+	// Keep discovery serialized through connection setup. Do not power-cycle
+	// the shared controller when a single peripheral fails to connect.
 	client, err := adapter.Connect(connectAddr, bluetooth.ConnectionParams{})
 	if err != nil {
 		var retErr error
@@ -197,6 +197,17 @@ func (c *DSPSClient) run(ctx context.Context, measurements chan<- Measurement, e
 	defer client.Disconnect()
 	c.logger.Printf("connected to %s", connectName)
 
+	// TinyGo v0.13's Linux central connect handler does not observe remote
+	// disconnects. Subscribe directly to BlueZ and check the current state too,
+	// covering a disconnect between Connect returning and installing the watch.
+	path := dbus.ObjectPath(devPathPrefix() + strings.ReplaceAll(connectName, ":", "_"))
+	disconnected, stopWatching, err := watchDisconnect(ctx, path)
+	if err != nil {
+		sendStarted(err)
+		return err
+	}
+	defer stopWatching()
+
 	services, err := client.DiscoverServices([]bluetooth.UUID{parsedDSPSServiceUUID})
 	if err != nil {
 		sendStarted(err)
@@ -207,19 +218,10 @@ func (c *DSPSClient) run(ctx context.Context, measurements chan<- Measurement, e
 		return fmt.Errorf("service %s not found", dspsServiceUUID)
 	}
 
-	allChars, err := services[0].DiscoverCharacteristics([]bluetooth.UUID{parsedDSPSNotifyCharUUID})
-	if err != nil {
-		sendStarted(err)
-		return fmt.Errorf("discover characteristics: %w", err)
-	}
-	c.logger.Printf("discovered service %s with %d characteristic(s)", strings.ToUpper(services[0].UUID().String()), len(allChars))
-	if len(allChars) == 0 {
-		sendStarted(errors.New("notify characteristic not found"))
-		return fmt.Errorf("notify characteristic %s not found", dspsNotifyCharUUID)
-	}
-	notifyChar := &allChars[0]
-
-	decode := func(data []byte) {
+	decode := func(ctx context.Context, data []byte) {
+		if ctx.Err() != nil {
+			return
+		}
 		c.logger.Printf("notify payload (len=%d data=%x)", len(data), data)
 		// Treat every notification as activity so the session's inactivity timer does not fire
 		// while the device is continuously streaming unconfirmed measurements.
@@ -239,23 +241,21 @@ func (c *DSPSClient) run(ctx context.Context, measurements chan<- Measurement, e
 			return
 		}
 
-		func() {
-			defer func() { recover() }() // tinygo's notify goroutine may fire after close(measurements)
-			select {
-			case measurements <- Measurement{
-				DeviceID:        c.deviceID,
-				CircumferenceMM: float64(decoded.CircumferenceMM),
-				Timestamp:       time.Now().UTC(),
-			}:
-			case <-ctx.Done():
-			}
-		}()
+		select {
+		case measurements <- Measurement{
+			DeviceID:        c.deviceID,
+			CircumferenceMM: float64(decoded.CircumferenceMM),
+			Timestamp:       time.Now().UTC(),
+		}:
+		case <-ctx.Done():
+		}
 	}
 
-	if err := notifyChar.EnableNotifications(decode); err != nil {
+	stopNotifications, err := subscribeTapeNotifications(ctx, path, decode)
+	if err != nil {
 		var retErr error
 		// "Not Connected" means the device dropped the link between our connect and
-		// subscribe calls. Treat it like a scan timeout so the FSM retries in 1s
+		// subscribe calls. Treat it like a scan timeout so the FSM retries in 2s
 		// rather than applying exponential backoff.
 		if strings.Contains(err.Error(), "Not Connected") {
 			retErr = fmt.Errorf("%w: subscribe: %v", ErrScanTimeout, err)
@@ -265,6 +265,7 @@ func (c *DSPSClient) run(ctx context.Context, measurements chan<- Measurement, e
 		sendStarted(retErr)
 		return retErr
 	}
+	defer stopNotifications()
 	sendStarted(nil)
 	releaseScanIfHeld()
 	c.logger.Printf("subscribed for notifications on %s", dspsNotifyCharUUID)
@@ -272,8 +273,8 @@ func (c *DSPSClient) run(ctx context.Context, measurements chan<- Measurement, e
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-disconnected:
-		return errors.New("ble connection lost")
+	case err := <-disconnected:
+		return err
 	}
 }
 
@@ -422,31 +423,29 @@ func addrFromDevicePath(path string) (bluetooth.Address, error) {
 	return bluetooth.Address{MACAddress: bluetooth.MACAddress{MAC: mac}}, nil
 }
 
-// Close cancels an active stream.
+// Close waits for the previous session to release its callbacks and device.
+// Never start another session over cleanup that is still in progress.
 func (c *DSPSClient) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	done := c.done
 	if c.cancel != nil {
 		c.cancel()
-		c.cancel = nil
 	}
-	return nil
-}
-
-func (c *DSPSClient) clearCancel() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.cancel = nil
+	c.mu.Unlock()
+	if done == nil {
+		return nil
+	}
+	timer := time.NewTimer(6 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		return errors.New("BLE session cleanup timed out; restart required")
+	}
 }
 
 func nonBlockingSend(errs chan<- error, err error) {
-	defer func() {
-		// Channel may be closed if the stream is shutting down; ignore panics from send.
-		if r := recover(); r != nil {
-			// intentionally swallow
-		}
-	}()
 	select {
 	case errs <- err:
 	default:

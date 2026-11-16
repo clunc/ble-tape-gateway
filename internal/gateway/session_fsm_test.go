@@ -131,3 +131,47 @@ func TestSessionAdapterRecovery(t *testing.T) {
 		})
 	}
 }
+
+type repeatedFailureClient struct {
+	err      error
+	attempts []time.Time
+	cancel   context.CancelFunc
+}
+
+func (c *repeatedFailureClient) Stream(ctx context.Context) (<-chan ble.Measurement, <-chan error, error) {
+	c.attempts = append(c.attempts, time.Now())
+	if len(c.attempts) == 6 {
+		c.cancel()
+		return nil, nil, ctx.Err()
+	}
+	return nil, nil, c.err
+}
+func (c *repeatedFailureClient) Close() error { return nil }
+
+func TestSleepingTapeDoesNotAccumulateLongRetryGaps(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		delays []time.Duration
+	}{
+		{"sleeping tape", fmt.Errorf("no advertisement: %w", ble.ErrScanTimeout), []time.Duration{2, 2, 2, 2, 2}},
+		{"stack failure", errors.New("transport failed"), []time.Duration{2, 4, 8, 16, 20}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				client := &repeatedFailureClient{err: tc.err, cancel: cancel}
+				fsm := newSessionFSM(client, &closingPublisher{}, log.New(io.Discard, "", 0))
+				if err := fsm.run(ctx); !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				for i, delay := range tc.delays {
+					if got := client.attempts[i+1].Sub(client.attempts[i]); got != delay*time.Second {
+						t.Fatalf("retry %d: %v, want %v", i, got, delay*time.Second)
+					}
+				}
+			})
+		})
+	}
+}

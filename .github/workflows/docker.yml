@@ -22,6 +22,17 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - uses: actions/setup-go@v6
+        if: matrix.image == 'gateway'
+        with:
+          go-version-file: go.mod
+
+      - name: Test Bluetooth session lifecycle
+        if: matrix.image == 'gateway'
+        run: |
+          command -v dbus-daemon
+          go test -race ./...
+
       - name: Log in to GitHub Container Registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
 
