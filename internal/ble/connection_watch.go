@@ -12,16 +12,37 @@ import (
 
 var errLinkDisconnected = errors.New("BlueZ reported tape disconnected")
 
+type connectionWatch struct {
+	disconnected  <-chan error
+	servicesReady <-chan struct{}
+	stop          func()
+}
+
+func (w *connectionWatch) waitServices(ctx context.Context) error {
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-w.disconnected:
+		return err
+	case <-w.servicesReady:
+		return nil
+	case <-timer.C:
+		return errors.New("timeout waiting for BlueZ services")
+	}
+}
+
 // A private bus gives this session an independent subscription lifetime.
 // Closing it removes every match and signal listener, including on setup errors.
-func watchDisconnect(ctx context.Context, path dbus.ObjectPath) (<-chan error, func(), error) {
+func watchConnection(ctx context.Context, path dbus.ObjectPath) (*connectionWatch, error) {
 	conn, err := dbus.SystemBusPrivate()
 	if err != nil {
-		return nil, nil, fmt.Errorf("watch connection: %w", err)
+		return nil, fmt.Errorf("watch connection: %w", err)
 	}
-	fail := func(err error) (<-chan error, func(), error) {
+	fail := func(err error) (*connectionWatch, error) {
 		conn.Close()
-		return nil, nil, fmt.Errorf("watch connection: %w", classifyAdapterError(err))
+		return nil, fmt.Errorf("watch connection: %w", classifyAdapterError(err))
 	}
 	if err := conn.Auth(nil); err != nil {
 		return fail(err)
@@ -42,19 +63,27 @@ func watchDisconnect(ctx context.Context, path dbus.ObjectPath) (<-chan error, f
 	}
 
 	readCtx, cancelRead := context.WithTimeout(ctx, 3*time.Second)
-	var connected dbus.Variant
+	var initial map[string]dbus.Variant
 	err = conn.Object("org.bluez", path).CallWithContext(readCtx,
-		"org.freedesktop.DBus.Properties.Get", 0, "org.bluez.Device1", "Connected").Store(&connected)
+		"org.freedesktop.DBus.Properties.GetAll", 0, "org.bluez.Device1").Store(&initial)
 	cancelRead()
 	if err != nil {
 		return fail(err)
 	}
-	if value, ok := connected.Value().(bool); !ok || !value {
+	if value, ok := initial["Connected"].Value().(bool); !ok || !value {
 		return fail(errLinkDisconnected)
 	}
 
 	watchCtx, cancel := context.WithCancel(ctx)
 	result := make(chan error, 1)
+	ready := make(chan struct{})
+	var readyOnce sync.Once
+	markReady := func(properties map[string]dbus.Variant) {
+		if resolved, _ := properties["ServicesResolved"].Value().(bool); resolved {
+			readyOnce.Do(func() { close(ready) })
+		}
+	}
+	markReady(initial)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -80,10 +109,11 @@ func watchDisconnect(ctx context.Context, path dbus.ObjectPath) (<-chan error, f
 					result <- errLinkDisconnected
 					return
 				}
+				markReady(properties)
 			}
 		}
 	}()
 	var once sync.Once
 	stop := func() { once.Do(func() { cancel(); conn.Close(); <-done }) }
-	return result, stop, nil
+	return &connectionWatch{disconnected: result, servicesReady: ready, stop: stop}, nil
 }

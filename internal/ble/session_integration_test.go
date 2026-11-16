@@ -247,9 +247,43 @@ func TestDSPSIsolatedReconnects(t *testing.T) {
 	})
 	t.Run("already lost connection is detected during watch setup", func(t *testing.T) {
 		fake.Disconnect()
-		_, _, err := watchDisconnect(ctx, testDevice)
+		_, err := watchConnection(ctx, testDevice)
 		if !errors.Is(err, errLinkDisconnected) {
 			t.Fatalf("expected disconnect, got %v", err)
+		}
+	})
+	t.Run("service discovery follows readiness and disconnect events", func(t *testing.T) {
+		for _, disconnect := range []bool{false, true} {
+			fake.Connect()
+			fake.device.SetMust("org.bluez.Device1", "ServicesResolved", false)
+			watch, err := watchConnection(ctx, testDevice)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- watch.waitServices(ctx) }()
+			select {
+			case err := <-done:
+				t.Fatalf("discovery finished before readiness: %v", err)
+			case <-time.After(10 * time.Millisecond):
+			}
+			if disconnect {
+				fake.Disconnect()
+			} else {
+				fake.device.SetMust("org.bluez.Device1", "ServicesResolved", true)
+			}
+			select {
+			case err := <-done:
+				if disconnect && !errors.Is(err, errLinkDisconnected) {
+					t.Fatalf("lost link while discovering: %v", err)
+				}
+				if !disconnect && err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("discovery did not react to BlueZ event")
+			}
+			watch.stop()
 		}
 	})
 }
@@ -269,5 +303,23 @@ func TestCleanupTimeoutNeverAllowsOverlappingSession(t *testing.T) {
 			t.Fatal("new session overlapped unfinished cleanup")
 		}
 		close(client.done)
+	})
+}
+
+func TestServiceDiscoveryCancellationAndDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		watch := &connectionWatch{disconnected: make(chan error), servicesReady: make(chan struct{})}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := watch.waitServices(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled discovery: %v", err)
+		}
+		start := time.Now()
+		if err := watch.waitServices(context.Background()); err == nil {
+			t.Fatal("unresolved services need a deadline")
+		}
+		if elapsed := time.Since(start); elapsed != 10*time.Second {
+			t.Fatalf("discovery deadline: %v", elapsed)
+		}
 	})
 }

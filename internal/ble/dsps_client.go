@@ -119,10 +119,6 @@ func (c *DSPSClient) Stream(ctx context.Context) (<-chan Measurement, <-chan err
 // callers should retry quickly rather than applying exponential backoff.
 var ErrScanTimeout = errors.New("scan timeout")
 
-var (
-	parsedDSPSServiceUUID = mustParseUUID(dspsServiceUUID)
-)
-
 func (c *DSPSClient) run(ctx context.Context, measurements chan<- Measurement, errs chan<- error, started chan<- error) error {
 	// Derive a context we cancel on return so the notification callback always
 	// sees ctx.Done() before the measurements channel is closed, preventing a
@@ -201,21 +197,18 @@ func (c *DSPSClient) run(ctx context.Context, measurements chan<- Measurement, e
 	// disconnects. Subscribe directly to BlueZ and check the current state too,
 	// covering a disconnect between Connect returning and installing the watch.
 	path := dbus.ObjectPath(devPathPrefix() + strings.ReplaceAll(connectName, ":", "_"))
-	disconnected, stopWatching, err := watchDisconnect(ctx, path)
+	connection, err := watchConnection(ctx, path)
 	if err != nil {
 		sendStarted(err)
 		return err
 	}
-	defer stopWatching()
+	defer connection.stop()
 
-	services, err := client.DiscoverServices([]bluetooth.UUID{parsedDSPSServiceUUID})
-	if err != nil {
+	// The same event watch handles discovery readiness and link loss, so a
+	// disconnect during setup does not wait out TinyGo's 10-second polling loop.
+	if err := connection.waitServices(ctx); err != nil {
 		sendStarted(err)
 		return fmt.Errorf("discover services: %w", err)
-	}
-	if len(services) == 0 {
-		sendStarted(errors.New("service not found"))
-		return fmt.Errorf("service %s not found", dspsServiceUUID)
 	}
 
 	decode := func(ctx context.Context, data []byte) {
@@ -273,7 +266,7 @@ func (c *DSPSClient) run(ctx context.Context, measurements chan<- Measurement, e
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case err := <-disconnected:
+	case err := <-connection.disconnected:
 		return err
 	}
 }
@@ -450,14 +443,6 @@ func nonBlockingSend(errs chan<- error, err error) {
 	case errs <- err:
 	default:
 	}
-}
-
-func mustParseUUID(value string) bluetooth.UUID {
-	uuid, err := bluetooth.ParseUUID(strings.ToLower(value))
-	if err != nil {
-		panic(fmt.Sprintf("invalid UUID %q: %v", value, err))
-	}
-	return uuid
 }
 
 // resetAdapter power-cycles the local BLE adapter via D-Bus to flush stale HCI
