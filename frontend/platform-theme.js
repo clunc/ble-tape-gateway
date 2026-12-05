@@ -60,13 +60,13 @@
           :host { display:inline-flex; flex:0 0 auto; vertical-align:middle; }
           button { box-sizing:border-box; width:54px; height:44px; margin:0; padding:0; border:0;
             display:grid; place-items:center; background:transparent; color:inherit; cursor:pointer; }
-          button:focus-visible { outline:2px solid light-dark(#155ca9,#9dcaff); outline-offset:1px; border-radius:8px; }
+          button:focus-visible { outline:2px solid light-dark(#155ca9,#75beff); outline-offset:1px; border-radius:8px; }
           .track { box-sizing:border-box; width:50px; height:28px; display:flex; align-items:center;
             padding:2px; border:1px solid #8797aa; border-radius:100px; background:#dbe4ed; }
           .thumb { width:22px; height:22px; border-radius:50%; display:grid; place-items:center;
             background:#fff; color:#835000; box-shadow:0 1px 3px #16253844; transition:transform .16s ease; }
-          [aria-checked=true] .track { background:#344b69; border-color:#879fbc; }
-          [aria-checked=true] .thumb { transform:translateX(22px); background:#e2edff; color:#284169; }
+          [aria-checked=true] .track { background:#3c3c3c; border-color:#858585; }
+          [aria-checked=true] .thumb { transform:translateX(22px); background:#e5e2dc; color:#4b4438; }
           [aria-checked=true] .sun, [aria-checked=false] .moon { display:none; }
           @media (prefers-reduced-motion:reduce) { .thumb { transition:none; } }
           @media (forced-colors:active) { .thumb { outline:1px solid ButtonText; } }
